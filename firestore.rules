@@ -50,6 +50,15 @@ service cloud.firestore {
       allow delete: if isAdmin() || managesLab(resource.data.labId);
     }
 
+    // Ảnh chụp thực tế của từng món (ảnh nén, lưu trong Firestore)
+    match /item_photos/{id} {
+      allow read: if active();
+      allow create: if (isAdmin() || managesLab(request.resource.data.labId))
+        && request.resource.data.data is string && request.resource.data.data.size() < 1000000;
+      allow update: if false;
+      allow delete: if isAdmin() || managesLab(resource.data.labId);
+    }
+
     // Mượn / trả
     match /loans/{id} {
       allow read: if active();

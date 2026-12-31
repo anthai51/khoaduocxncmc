@@ -308,10 +308,75 @@ function loanRowHtml(l, can){
     ${can ? `<td><div class="act">${active ? `<button class="btn sm" data-act="loanReturn" data-id="${esc(l.id)}">Trả</button>` : ''}
       <button class="btn sm danger" data-act="loanDel" data-id="${esc(l.id)}">Xóa</button></div></td>` : ''}</tr>`;
 }
+/* ---------- ảnh thực tế của từng món ---------- */
+const PH_MAX = 12;
+function photoStrip(i, can){
+  const ph = (i.photos || []).filter(p => /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(p.t || ''));
+  if(!ph.length && !can) return '';
+  const show = ph.slice(0, 4);
+  return `<div class="ph">${show.map((p, k) => `<button type="button" class="ph-t" data-act="phView" data-id="${esc(i.id)}" data-k="${k}" title="Xem ảnh"><img src="${p.t}" alt="Ảnh ${esc(i.name)}" loading="lazy"></button>`).join('')}`
+    + (ph.length > 4 ? `<button type="button" class="ph-t ph-more" data-act="phView" data-id="${esc(i.id)}" data-k="4">+${ph.length - 4}</button>` : '')
+    + (can && ph.length < PH_MAX ? `<button type="button" class="ph-add" data-act="phAdd" data-id="${esc(i.id)}" title="Thêm ảnh chụp thực tế" aria-label="Thêm ảnh"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>` : '')
+    + `</div>`;
+}
+function loadImg(file){
+  return new Promise((ok, no) => { const u = URL.createObjectURL(file), im = new Image();
+    im.onload = () => { URL.revokeObjectURL(u); ok(im); }; im.onerror = () => { URL.revokeObjectURL(u); no(new Error('Không đọc được ảnh')); }; im.src = u; });
+}
+function shrink(im, max, q){
+  const r = Math.min(1, max / Math.max(im.naturalWidth, im.naturalHeight));
+  const c = document.createElement('canvas'); c.width = Math.round(im.naturalWidth * r); c.height = Math.round(im.naturalHeight * r);
+  const x = c.getContext('2d'); x.fillStyle = '#fff'; x.fillRect(0, 0, c.width, c.height); x.drawImage(im, 0, 0, c.width, c.height);
+  return {url: c.toDataURL('image/jpeg', q), w: c.width, h: c.height};
+}
+async function addPhotos(it, files){
+  const l = S.labs.find(x => x.id === it.labId); if(!l || !guard(l)) return;
+  files = [...files].filter(f => /^image\//.test(f.type)).slice(0, PH_MAX - (it.photos || []).length);
+  if(!files.length) return toast('Mỗi món tối đa ' + PH_MAX + ' ảnh.');
+  toast(`Đang tải ${files.length} ảnh lên…`);
+  let done = 0;
+  for(const f of files){
+    try{
+      const im = await loadImg(f);
+      let big = shrink(im, 1600, .8); if(big.url.length > 900000) big = shrink(im, 1200, .7); if(big.url.length > 900000) big = shrink(im, 900, .6);
+      const th = shrink(im, 120, .6);
+      const ref = db.collection('item_photos').doc();
+      await ref.set({itemId: it.id, labId: it.labId, data: big.url, w: big.w, h: big.h, at: Date.now(), by: S.me.id, byName: S.me.name || S.me.username || ''});
+      await db.doc('items/' + it.id).update({photos: firebase.firestore.FieldValue.arrayUnion({id: ref.id, t: th.url, at: Date.now()})});
+      done++;
+    }catch(e){ console.error(e); toast('Lỗi tải ảnh: ' + (e.code || e.message)); }
+  }
+  if(done){ await addLog(it.labId, {act:'photo', name: it.name, note: done + ' ảnh'}); toast(`Đã thêm ${done} ảnh cho ${it.name}.`); }
+}
+async function viewPhotos(it, k){
+  const l = S.labs.find(x => x.id === it.labId), can = l && canEditLab(l), ph = (it.photos || []).filter(p => /^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(p.t || ''));
+  if(!ph.length) return;
+  k = Math.max(0, Math.min(ph.length - 1, Number(k) || 0));
+  modal(`Ảnh thực tế · ${it.name}`, `<div class="phv"><div class="phv-main" id="phMain"><div class="loading">Đang tải ảnh…</div></div>
+    <div class="phv-meta" id="phMeta"></div>
+    <div class="phv-strip">${ph.map((p, j) => `<button type="button" class="ph-t ${j===k?'on':''}" data-act="phView" data-id="${esc(it.id)}" data-k="${j}"><img src="${p.t}" alt=""></button>`).join('')}
+    ${can && ph.length < PH_MAX ? `<button type="button" class="ph-add" data-act="phAdd" data-id="${esc(it.id)}" title="Thêm ảnh"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>` : ''}</div>
+    <div class="foot">${can ? `<button class="btn danger" type="button" data-act="phDel" data-id="${esc(it.id)}" data-k="${k}" style="margin-right:auto">Xóa ảnh này</button>` : ''}<button class="btn" type="button" data-act="close">Đóng</button></div></div>`);
+  const m = $('#modal').querySelector('.dlg'); if(m) m.classList.add('wide');
+  try{
+    const d = await db.doc('item_photos/' + ph[k].id).get();
+    const box = $('#phMain'); if(!box) return;
+    if(!d.exists){ box.innerHTML = '<div class="empty">Không tìm thấy ảnh gốc.</div>'; return; }
+    const v = d.data();
+    if(!/^data:image\/jpeg;base64,[A-Za-z0-9+/=]+$/.test(v.data || '')){ box.innerHTML = '<div class="empty">Ảnh không hợp lệ.</div>'; return; }
+    box.innerHTML = `<img src="${v.data}" alt="Ảnh ${esc(it.name)}">`;
+    $('#phMeta').textContent = `Ảnh ${k + 1}/${ph.length} · ${fmtTime(v.at)}${v.byName ? ' · ' + v.byName : ''}`;
+  }catch(e){ const box = $('#phMain'); if(box) box.innerHTML = `<div class="empty">Không tải được ảnh (${esc(e.code || e.message)}).</div>`; }
+}
+async function deletePhotosOf(itemId){
+  const q = await db.collection('item_photos').where('itemId', '==', itemId).get();
+  for(const d of q.docs) await d.ref.delete();
+}
+
 function listHtml(lab){
   if(S.tab === 'log'){
     const ent = S.logs[lab.id] || [];
-    const acts = {add:'Thêm mới', edit:'Chỉnh sửa', del:'Xóa', in:'Nhập kho', out:'Xuất kho', loan:'Cho mượn thiết bị', return:'Trả thiết bị'};
+    const acts = {photo:'Thêm ảnh thực tế', photoDel:'Xóa ảnh thực tế', add:'Thêm mới', edit:'Chỉnh sửa', del:'Xóa', in:'Nhập kho', out:'Xuất kho', loan:'Cho mượn thiết bị', return:'Trả thiết bị'};
     return ent.length ? `<div class="log">${ent.map(e => `<div><time>${fmtTime(e.at)}</time><span><b>${esc(e.byName || nameOf(e.uid))}</b> · ${acts[e.act]||''} <b>${esc(e.name||'')}</b>${e.qty ? ` (${e.act==='out'?'−':e.act==='loan'||e.act==='return'?'':'+'}${fmtNum(e.qty)} ${esc(e.unit||'')})` : ''}${e.note ? ` <span class="muted">— ${esc(e.note)}</span>` : ''}</span></div>`).join('')}</div>`
       : `<div class="empty">Chưa có thao tác nào được ghi lại.</div>`;
   }
@@ -342,34 +407,34 @@ function listHtml(lab){
   if(S.tab === 'equipment'){
     head = th('Thiết bị') + th('SL','num') + th('Trạng thái') + th('Hiệu chuẩn tiếp theo') + th('Vị trí') + th('Nhập trong năm học') + (can ? th('') : '');
     rows = list.map(i => { const d = daysTo(i.nextCheck), sev = d == null ? 0 : d < 0 ? 2 : d <= 30 ? 1 : 0;
-      return `<tr><td><div class="nm">${esc(i.name)}</div><span class="cd">${esc(i.code||'')}</span>${i.serial ? `<span class="cd">S/N ${esc(i.serial)}</span>` : ''}${i.note ? `<div class="hint">${esc(i.note)}</div>` : ''}</td>
+      return `<tr><td><div class="nm">${esc(i.name)}</div>${photoStrip(i,can)}<span class="cd">${esc(i.code||'')}</span>${i.serial ? `<span class="cd">S/N ${esc(i.serial)}</span>` : ''}${i.note ? `<div class="hint">${esc(i.note)}</div>` : ''}</td>
       <td class="num">${fmtNum(i.qty)} ${esc(i.unit||'')}</td><td><span class="pill ${EQ_PILL[i.status||'ok']}">${EQ[i.status||'ok']}</span></td>
       <td>${i.nextCheck ? `<span class="pill ${sev?'s'+sev:''}">${fmtDate(i.nextCheck)}</span>` : '<span class="muted">—</span>'}</td>
       <td>${esc(i.location||'—')}</td>${yearCell(i)}${actCell(i,can,false)}</tr>`; }).join('');
   } else if(S.tab === 'furniture'){
     head = th('Trang bị') + th('SL','num') + th('Trạng thái') + th('Vị trí') + th('Nhập trong năm học') + (can ? th('') : '');
-    rows = list.map(i => `<tr><td><div class="nm">${esc(i.name)}</div><span class="cd">${esc(i.code||'')}</span></td>
+    rows = list.map(i => `<tr><td><div class="nm">${esc(i.name)}</div>${photoStrip(i,can)}<span class="cd">${esc(i.code||'')}</span></td>
       <td class="num">${fmtNum(i.qty)} ${esc(i.unit||'')}</td><td><span class="pill ${EQ_PILL[i.status||'ok']}">${EQ[i.status||'ok']}</span></td>
       <td>${esc(i.location||'—')}</td>${yearCell(i)}${actCell(i,can,false)}</tr>`).join('');
   } else if(S.tab === 'supply'){
     head = th('Vật tư') + th('Tồn kho') + th('Tối thiểu','num') + th('Vị trí') + th('Nhập trong năm học') + (can ? th('') : '');
-    rows = list.map(i => `<tr><td><div class="nm">${esc(i.name)}</div><span class="cd">${esc(i.code||'')}</span></td>
+    rows = list.map(i => `<tr><td><div class="nm">${esc(i.name)}</div>${photoStrip(i,can)}<span class="cd">${esc(i.code||'')}</span></td>
       <td class="num">${stockCell(i)}</td><td class="num">${i.minQty!=null && i.minQty!=='' ? fmtNum(i.minQty)+' '+esc(i.unit||'') : '—'}</td>
       <td>${esc(i.location||'—')}</td>${yearCell(i)}${actCell(i,can,true)}</tr>`).join('');
   } else if(S.tab === 'chemical'){
     head = th('Hóa chất') + th('Nguy hại') + th('Tồn kho') + th('Hạn dùng') + th('Vị trí') + th('Nhập trong năm học') + (can ? th('') : '');
-    rows = list.map(i => `<tr><td><div class="nm">${esc(i.name)}</div><span class="cd">${esc(i.formula||'')}</span>${i.cas ? `<span class="cd">CAS ${esc(i.cas)}</span>` : ''}${i.conc ? `<div class="hint">${esc(i.conc)}</div>` : ''}</td>
+    rows = list.map(i => `<tr><td><div class="nm">${esc(i.name)}</div>${photoStrip(i,can)}<span class="cd">${esc(i.formula||'')}</span>${i.cas ? `<span class="cd">CAS ${esc(i.cas)}</span>` : ''}${i.conc ? `<div class="hint">${esc(i.conc)}</div>` : ''}</td>
       <td>${(i.hazards||[]).map(h => `<span class="hz"><i></i>${esc(HAZ[h]||h)}</span>`).join('') || '<span class="muted">—</span>'}</td>
       <td class="num">${stockCell(i)}</td>${expCell(i)}
       <td>${esc(i.location||'—')}</td>${yearCell(i)}${actCell(i,can,true)}</tr>`).join('');
   } else if(S.tab === 'drug'){
     head = th('Thuốc, dược chất') + th('Tồn kho') + th('Hạn dùng') + th('Vị trí') + th('Nhập trong năm học') + (can ? th('') : '');
-    rows = list.map(i => `<tr><td><div class="nm">${esc(i.name)}</div>${i.code ? `<span class="cd">${esc(i.code)}</span>` : ''}${i.conc ? `<div class="hint">${esc(i.conc)}</div>` : ''}</td>
+    rows = list.map(i => `<tr><td><div class="nm">${esc(i.name)}</div>${photoStrip(i,can)}${i.code ? `<span class="cd">${esc(i.code)}</span>` : ''}${i.conc ? `<div class="hint">${esc(i.conc)}</div>` : ''}</td>
       <td class="num">${stockCell(i)}</td>${expCell(i)}
       <td>${esc(i.location||'—')}</td>${yearCell(i)}${actCell(i,can,true)}</tr>`).join('');
   } else {
     head = th('Dược liệu, đông dược') + th('Tồn kho') + th('Hạn dùng') + th('Vị trí') + th('Nhập trong năm học') + (can ? th('') : '');
-    rows = list.map(i => `<tr><td><div class="nm">${esc(i.name)}</div>${i.code ? `<span class="cd">${esc(i.code)}</span>` : ''}${i.origin ? `<div class="hint">Xuất xứ: ${esc(i.origin)}</div>` : ''}</td>
+    rows = list.map(i => `<tr><td><div class="nm">${esc(i.name)}</div>${photoStrip(i,can)}${i.code ? `<span class="cd">${esc(i.code)}</span>` : ''}${i.origin ? `<div class="hint">Xuất xứ: ${esc(i.origin)}</div>` : ''}</td>
       <td class="num">${stockCell(i)}</td>${expCell(i)}
       <td>${esc(i.location||'—')}</td>${yearCell(i)}${actCell(i,can,true)}</tr>`).join('');
   }
@@ -628,7 +693,7 @@ const actions = {
     const n = itemsOf(l.id).length;
     modal('Xóa phòng?', `<p>Xóa phòng <b>${esc(l.name)}</b> cùng ${n} mục thiết bị, vật tư, hóa chất và nhật ký của phòng. Không thể hoàn tác.</p>
       <div class="foot"><button class="btn" type="button" data-act="close">Hủy</button><button class="btn danger" type="button" data-act="dellab2" data-id="${esc(l.id)}">Xóa phòng</button></div>`); },
-  dellab2: d => { closeModal(); enqueue(async () => { for(const it of itemsOf(d.id)) await db.doc('items/' + it.id).delete();
+  dellab2: d => { closeModal(); enqueue(async () => { for(const it of itemsOf(d.id)){ if((it.photos||[]).length) await deletePhotosOf(it.id).catch(() => {}); await db.doc('items/' + it.id).delete(); }
     await db.doc('logs/' + d.id).delete(); await db.doc('labs/' + d.id).delete(); }); go('overview'); toast('Đã xóa phòng.'); },
   claim: d => { const l = S.labs.find(x => x.id === d.id);
     if(!l || l.managerId) return; if(myLab()) return toast('Bạn đang phụ trách một phòng khác.');
@@ -654,11 +719,22 @@ const actions = {
     modal('Xóa lượt mượn?', `<p>Xóa bản ghi mượn <b>${esc(ln.itemName)}</b> (${esc(ln.borrower)})? Không thể hoàn tác.</p>
       <div class="foot"><button class="btn" type="button" data-act="close">Hủy</button><button class="btn danger" type="button" data-act="loanDel2" data-id="${esc(ln.id)}">Xóa</button></div>`); },
   loanDel2: d => { closeModal(); enqueue(() => db.doc('loans/' + d.id).delete()); },
+  phAdd: d => { const it = itemById(d.id); if(!it) return; const l = S.labs.find(x => x.id === it.labId); if(!l || !guard(l)) return;
+    const f = document.createElement('input'); f.type = 'file'; f.accept = 'image/*'; f.multiple = true;
+    f.onchange = () => { closeModal(); addPhotos(it, f.files); }; f.click(); },
+  phView: d => { const it = itemById(d.id); if(it) viewPhotos(it, d.k); },
+  phDel: d => { const it = itemById(d.id); if(!it) return; const l = S.labs.find(x => x.id === it.labId); if(!l || !guard(l)) return;
+    const p = (it.photos || [])[Number(d.k) || 0]; if(!p) return;
+    if(!confirm('Xóa ảnh này của ' + it.name + '?')) return;
+    closeModal();
+    enqueue(async () => { await db.doc('item_photos/' + p.id).delete().catch(() => {});
+      await db.doc('items/' + it.id).update({photos: firebase.firestore.FieldValue.arrayRemove(p)});
+      await addLog(it.labId, {act:'photoDel', name: it.name}); }); },
   edit: d => { const l = curLab(), it = itemById(d.id); if(l && it && guard(l)) itemForm(it.type, it); },
   del: d => { const l = curLab(), it = itemById(d.id); if(!l || !it || !guard(l)) return;
     modal('Xóa mục này?', `<p>Xóa <b>${esc(it.name)}</b> khỏi ${esc(l.name)}?</p><div class="foot"><button class="btn" type="button" data-act="close">Hủy</button><button class="btn danger" type="button" data-act="del2" data-id="${esc(it.id)}">Xóa</button></div>`); },
   del2: d => { const l = curLab(), it = itemById(d.id); if(!l || !it || !guard(l)) return; closeModal();
-    enqueue(async () => { await db.doc('items/' + it.id).delete(); await addLog(l.id, {act:'del', name:it.name}); }); },
+    enqueue(async () => { if((it.photos||[]).length) await deletePhotosOf(it.id).catch(() => {}); await db.doc('items/' + it.id).delete(); await addLog(l.id, {act:'del', name:it.name}); }); },
   adj: d => { const l = curLab(), it = itemById(d.id); if(!l || !it || !guard(l)) return;
     modal(`Nhập/Xuất: ${it.name}`, `<form id="fAdj" data-id="${esc(it.id)}" class="dlgb" style="padding:0"><p class="hint">Tồn hiện tại: <b>${fmtNum(it.qty)} ${esc(it.unit||'')}</b></p>
       <div class="grid2"><label class="fld"><span>Thao tác</span><select id="a_act"><option value="in">Nhập kho (+)</option><option value="out">Xuất kho (−)</option></select></label>
